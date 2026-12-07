@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>BlindBidDuel — Sealed-Bid Bluffing Duel on FHE</title>
 <link rel="stylesheet" href="style.css" />
+<script src="coi-serviceworker.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
 </head>
 <body>
@@ -106,6 +107,7 @@
   <section class="card hidden" id="simCard">
     <h2>Offline simulation</h2>
     <p class="hint">The FHE relayer could not be initialised in this browser, so on-chain encrypted bids are unavailable here. This local simulation mirrors the exact contract rules (prize 16–47, budget 100, winner pays own bid, Peek once, ties pay nothing) so the game loop can still be tried. On a normal browser with MetaMask the real Sepolia mode above is used.</p>
+    <p class="hint" id="fheDiag"></p>
     <div class="row">
       <button id="simStartBtn" class="btn primary">Start simulation vs Bot</button>
     </div>

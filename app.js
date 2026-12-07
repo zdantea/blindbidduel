@@ -56,17 +56,58 @@ function setStatus(msg, kind = "") {
   bar.className = "status" + (kind ? " " + kind : "");
 }
 function errText(e) {
-  return (e && (e.shortMessage || e.reason || e.message)) || String(e);
+  if (!e) return "unknown error";
+  const name = e.name && e.name !== "Error" ? e.name + ": " : "";
+  const msg = e.shortMessage || e.reason || e.message || String(e);
+  const cause = e.cause ? " (cause: " + errText(e.cause) + ")" : "";
+  return name + msg + cause;
+}
+function fheDiag(stage) {
+  return "stage=" + stage +
+    ", crossOriginIsolated=" + String(window.crossOriginIsolated) +
+    ", SharedArrayBuffer=" + (typeof SharedArrayBuffer) +
+    ", serviceWorker=" + ("serviceWorker" in navigator);
 }
 
 // ---------- FHE relayer ----------
+let fheInitError = null;   // { stage, error } when init fails
+let fhePromise = null;     // in-flight / settled init promise
 async function initFhe() {
-  const sdk = await import(RELAYER_ESM);
-  await sdk.initSDK({ tfheParams: TFHE_WASM, kmsParams: KMS_WASM });
-  const network = window.ethereum || RPC_URL;
-  fhe = await sdk.createInstance({ ...sdk.SepoliaConfig, network });
-  fheReady = true;
-  return sdk;
+  let stage = "import-sdk";
+  try {
+    const sdk = await import(RELAYER_ESM);
+    stage = "initSDK";
+    // thread: 0 forces single-threaded WASM. The SDK is loaded cross-origin
+    // from a CDN, and browsers refuse to spawn Workers from cross-origin
+    // scripts, so the SDK's thread pool would throw a SecurityError here.
+    // Shared WASM memory still requires cross-origin isolation, which
+    // coi-serviceworker provides on GitHub Pages.
+    await sdk.initSDK({ tfheParams: TFHE_WASM, kmsParams: KMS_WASM, thread: 0 });
+    stage = "createInstance";
+    // Read-only RPC for instance creation: avoids wallet chain-switch races.
+    fhe = await sdk.createInstance({ ...sdk.SepoliaConfig, network: RPC_URL });
+    fheReady = true;
+    fheInitError = null;
+    return sdk;
+  } catch (e) {
+    fheReady = false;
+    fheInitError = { stage, error: e };
+    console.error("FHE relayer init failed at stage '" + stage + "':", e);
+    throw e;
+  }
+}
+function startFheInit() {
+  if (!fhePromise) {
+    fhePromise = initFhe().then(
+      () => setStatus("Ready. FHE relayer initialised — connect your wallet (Sepolia) to play on-chain.", "ok"),
+      (e) => {
+        setStatus("FHE relayer failed to initialise at " + fheInitError.stage + ": " + errText(e) +
+          " [" + fheDiag(fheInitError.stage) + "]. On-chain bids unavailable in this browser — offline simulation enabled below.", "err");
+        showSim();
+      }
+    );
+  }
+  return fhePromise;
 }
 
 async function encryptBid(value, userAddress) {
@@ -119,13 +160,9 @@ async function connect() {
   $("accountLabel").textContent = short(account);
   $("connectBtn").textContent = "Connected";
   setStatus("Wallet connected: " + account + " — initialising FHE relayer…");
-  try {
-    await initFhe();
+  await startFheInit();
+  if (fheReady) {
     setStatus("Ready. FHE relayer initialised — bids will be encrypted in your browser.", "ok");
-  } catch (e) {
-    fheReady = false;
-    setStatus("FHE relayer failed to initialise (" + errText(e) + "). On-chain bids unavailable in this browser — offline simulation enabled below.", "err");
-    showSim();
   }
   enableLobby();
   const q = new URLSearchParams(location.search).get("match");
@@ -436,7 +473,14 @@ async function maybeBotTurn() {
 
 // ---------- offline simulation fallback ----------
 let sim = null;
-function showSim() { $("simCard").classList.remove("hidden"); }
+function showSim() {
+  $("simCard").classList.remove("hidden");
+  if (fheInitError) {
+    $("fheDiag").textContent = "Diagnostics — " + fheDiag(fheInitError.stage) +
+      "; error: " + errText(fheInitError.error) +
+      ". If crossOriginIsolated is false, reload the page once (the isolation service worker needs one reload); if it stays false, open this page in Chrome or the MetaMask browser instead of an in-app webview.";
+  }
+}
 function simStart() {
   sim = { round: 1, budget: 100, score: 0, botBudget: 100, botScore: 0, peekUsed: false, prize: 16 + Math.floor(Math.random() * 32) };
   $("simArea").classList.remove("hidden");
@@ -512,7 +556,8 @@ $("etherscanLink").href = "https://sepolia.etherscan.io/address/" + CONTRACT;
 // Read-only contract for chain info before wallet connects.
 provider = new ethers.JsonRpcProvider(RPC_URL);
 contract = new ethers.Contract(CONTRACT, ABI, provider);
-setStatus("Connect your wallet (Sepolia) to play on-chain, or load a match ID to spectate public state.");
+setStatus("Initialising FHE relayer…");
+startFheInit();
 refreshChainInfo();
 const q0 = new URLSearchParams(location.search).get("match");
 if (q0 !== null && q0 !== "") { $("joinId").value = q0; loadMatch(BigInt(q0)); }
