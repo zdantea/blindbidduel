@@ -79,28 +79,69 @@ function errText(e) {
 }
 
 // FHE operations cost variable gas from block to block (coprocessor work is
-// priced per execution path), so ethers' point estimate can undershoot and
-// the tx dies out-of-gas (observed live: bot joinMatch gasLimit == gasUsed
-// 1,057,484 while a fresh estimate was 1,275,041). Every FHE contract call
-// therefore sends with gasLimit = ceil(estimate × 1.5); if estimation itself
-// fails, fall back to a generous fixed limit per function. Unused gas is
-// refunded, so the buffer only costs anything when the extra gas is needed.
-const GAS_FALLBACK = {
-  createMatch: 1500000n,
-  joinMatch: 2500000n,
-  bid: 2500000n,
-  peek: 1500000n,
-  resolveRound: 2500000n,
+// priced per execution path and depends on state + caller), so ethers' point
+// estimate can undershoot and the tx dies out-of-gas (observed live: bot
+// joinMatch gasLimit == gasUsed 1,057,484 while a fresh estimate was
+// 1,275,041). Every FHE call therefore:
+//   1. estimates gas immediately before sending, from the actual sender,
+//      with the exact encrypted input + proof that will be sent;
+//   2. sends gasLimit = max(ceil(estimate × 1.5), floor[method]), capped at
+//      the EIP-7825 per-tx limit of 16,777,216;
+//   3. floors are ≈1.3× the highest gasUsed observed per function in real
+//      Sepolia runs (see GAS_FLOOR notes; unused gas is refunded);
+//   4. if estimation REVERTS, the revert reason is shown and nothing is
+//      sent — a fallback limit is used only for RPC/network errors.
+const GAS_CAP = 16777216n; // EIP-7825
+// Floors from a real Sepolia E2E run on 2026-12-07 (match #2, contract
+// 0x0ca0…709E): createMatch gasUsed 888,542 (earlier max 986,458),
+// joinMatch 1,263,839 (fresh estimate seen 1,275,041), bid 747,105 /
+// 649,327, peek 453,661, resolveRound 2,020,854. Floor = ≥1.3× the highest
+// observed gasUsed, rounded up. claimTimeout floor set from its own
+// measured run (see commit notes).
+const GAS_FLOOR = {
+  createMatch: 1400000n,   // 1.3×986,458 = 1,282,395
+  joinMatch: 1800000n,     // 1.3×1,275,041 = 1,657,553
+  bid: 1200000n,           // 1.3×747,105 = 971,237
+  peek: 800000n,           // 1.3×453,661 = 589,759
+  resolveRound: 2800000n,  // 1.3×2,020,854 = 2,627,110
   claimTimeout: 1500000n,
 };
+function isNetworkError(e) {
+  if (!e) return false;
+  if (["TIMEOUT", "NETWORK_ERROR", "SERVER_ERROR"].includes(e.code)) return true;
+  const m = (e.message || "") + " " + (e.shortMessage || "");
+  return /fetch failed|network|timeout|timed out|ECONN|socket|502|503|504/i.test(m) &&
+    !/execution reverted|CALL_EXCEPTION/i.test(m + " " + (e.code || ""));
+}
+function revertReason(contractObj, e) {
+  let reason = e.reason || e.shortMessage || e.message || "execution reverted";
+  const data = e.data || (e.info && e.info.error && e.info.error.data);
+  if (data && contractObj.interface) {
+    try {
+      const parsed = contractObj.interface.parseError(data);
+      if (parsed) reason = parsed.name + (parsed.args && parsed.args.length ? "(" + parsed.args.join(", ") + ")" : "");
+    } catch (_) {}
+  }
+  return reason;
+}
 async function sendFhe(contractObj, method, args) {
+  const floor = GAS_FLOOR[method] || 2500000n;
   let gasLimit;
   try {
     const est = await contractObj[method].estimateGas(...args);
-    gasLimit = (est * 3n + 1n) / 2n; // ceil(est × 1.5)
-  } catch (_) {
-    gasLimit = GAS_FALLBACK[method] || 2500000n;
+    const buffered = (est * 3n + 1n) / 2n; // ceil(est × 1.5)
+    gasLimit = buffered > floor ? buffered : floor;
+  } catch (e) {
+    if (isNetworkError(e)) {
+      gasLimit = floor; // RPC/network hiccup: floor is safe to send with
+    } else {
+      // Estimation reverted: the real call would revert too. Surface the
+      // reason and send nothing.
+      throw new Error(method + " would revert: " + revertReason(contractObj, e) +
+        " — nothing was sent. Check the match state and try the right action.");
+    }
   }
+  if (gasLimit > GAS_CAP) gasLimit = GAS_CAP;
   setTxPending(true);
   try {
     return await contractObj[method](...args, { gasLimit });
@@ -237,6 +278,28 @@ async function userDecrypt(handles, userAddress, signFn) {
   const pairs = handles.map((h) => ({ handle: h, contractAddress: CONTRACT }));
   const res = await fhe.userDecrypt(pairs, privateKey, publicKey, signature, [CONTRACT], userAddress, start, days);
   return res; // record handle -> clear value
+}
+
+// Decryption goes through the relayer and can take a few seconds; show an
+// explicit decrypting state, time out after 60s, and retry once before
+// giving up (the on-chain result is safe either way — a page refresh
+// re-reads and re-decrypts it).
+async function decryptWithRetry(label, fn) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    setStatus("Decrypting " + label + " via the FHE relayer…" + (attempt > 1 ? " (retry " + attempt + "/2)" : ""));
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("decrypt timeout after 60s")), 60000)),
+      ]);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) setStatus("Decrypting " + label + " is slow (" + errText(e) + ") — retrying once…");
+    }
+  }
+  throw new Error("Could not decrypt " + label + " after 2 attempts: " + errText(lastErr) +
+    ". The on-chain result is safe — refresh the page to re-read and re-decrypt it.");
 }
 
 async function publicDecrypt(handles) {
@@ -382,7 +445,7 @@ async function doPeek() {
     const tx = await sendFhe(contract, "peek", [matchId]);
     await waitTx(tx, "Peek");
     const handle = await contract.getPeekHint(matchId, isA);
-    const res = await userDecrypt([handle], account, (d, t, m) => signer.signTypedData(d, t, m));
+    const res = await decryptWithRetry("your peek bit", () => userDecrypt([handle], account, (d, t, m) => signer.signTypedData(d, t, m)));
     const bit = clearVal(res, handle);
     $("peekResult").classList.remove("hidden");
     $("peekResult").innerHTML = bit
@@ -477,7 +540,7 @@ async function showLastResult(m) {
   try {
     const [aWonH, prizeH] = await contract.getLastResult(matchId);
     if (prizeH === ethers.ZeroHash) return;
-    const res = await publicDecrypt([aWonH, prizeH]);
+    const res = await decryptWithRetry("the round result", () => publicDecrypt([aWonH, prizeH]));
     const prize = Number(clearVal(res, prizeH));
     const aWon = Boolean(clearVal(res, aWonH));
     let text;
@@ -498,21 +561,27 @@ async function showLastResult(m) {
     const el = $("lastResult");
     el.innerHTML = text;
     el.classList.remove("hidden");
-  } catch (_) { /* result decryption is best-effort until handles are published */ }
+  } catch (e) {
+    // Handles may simply not be published yet; but a hard decrypt failure
+    // after retries deserves a visible status.
+    if (e && /Could not decrypt/.test(e.message || "")) setStatus(errText(e), "err");
+  }
 }
 
 async function showFinal(m) {
   if (!fheReady) return;
   try {
     const [sAH, sBH] = await Promise.all([contract.getScore(matchId, true), contract.getScore(matchId, false)]);
-    const res = await publicDecrypt([sAH, sBH]);
+    const res = await decryptWithRetry("the final scores", () => publicDecrypt([sAH, sBH]));
     const sa = Number(clearVal(res, sAH)), sb = Number(clearVal(res, sBH));
     const winner = sa === sb ? "Draw!" : "🏆 Player " + (sa > sb ? "A" : "B") + " wins the duel!";
     const el = $("finalResult");
     el.innerHTML = "Final scores (now public): A <b>" + sa + "</b> — B <b>" + sb + "</b>. " + winner;
     el.classList.remove("hidden");
     setStatus("Match finished. Final scores are publicly decryptable — anyone can verify the result.", "ok");
-  } catch (_) {}
+  } catch (e) {
+    if (e && /Could not decrypt/.test(e.message || "")) setStatus(errText(e), "err");
+  }
 }
 
 async function renderHistory() {
@@ -534,6 +603,17 @@ async function renderHistory() {
 }
 
 // ---------- demo vs bot (real on-chain, second wallet) ----------
+// Bot mutex: bot txs run strictly one at a time on this chain, each awaited
+// to its receipt before the next starts (no nonce races, no overlapping
+// FHE sends). Bot encrypted inputs are always created for bot.address —
+// the input proof binds (contract, sender), so a user-address proof would
+// revert on-chain.
+let botChain = Promise.resolve();
+function botQueue(fn) {
+  const run = () => fn();
+  botChain = botChain.then(run, run);
+  return botChain;
+}
 async function startBotDemo() {
   if (txPending) return;
   try {
@@ -556,8 +636,10 @@ async function startBotDemo() {
     setStatus("Bot ready (" + short(bot.address) + "). Creating your match…");
     await createMatch();
     setStatus("Bot joining match #" + matchId + "…");
-    const tx = await sendFhe(bot.contract, "joinMatch", [matchId]);
-    await waitTx(tx, "Bot join");
+    await botQueue(async () => {
+      const tx = await sendFhe(bot.contract, "joinMatch", [matchId]);
+      await waitTx(tx, "Bot join");
+    });
     setStatus("Demo match live! Place your bid — the bot will answer with its own encrypted bid.", "ok");
     await refresh();
   } catch (e) { setStatus("Bot demo failed: " + errText(e), "err"); }
@@ -579,6 +661,7 @@ async function maybeBotTurn() {
   const botHasBid = botIsA ? m.hasBidA : m.hasBidB;
   const bothBid = m.hasBidA && m.hasBidB;
   botBusy = true;
+  await botQueue(async () => {
   try {
     if (!botHasBid) {
       // Bot peeks once, in round 3, then sizes its bid by the hint.
@@ -588,7 +671,7 @@ async function maybeBotTurn() {
         const ptx = await sendFhe(bot.contract, "peek", [matchId]);
         await waitTx(ptx, "Bot peek");
         const h = await bot.contract.getPeekHint(matchId, botIsA);
-        const res = await userDecrypt([h], bot.address, (d, t, msg) => bot.wallet.signTypedData(d, t, msg));
+        const res = await decryptWithRetry("the bot peek bit", () => userDecrypt([h], bot.address, (d, t, msg) => bot.wallet.signTypedData(d, t, msg)));
         amount = clearVal(res, h) ? 35 + Math.floor(Math.random() * 25) : 5 + Math.floor(Math.random() * 10);
         setStatus("Bot used its Peek and sized its bid by the one-bit hint.");
       }
@@ -607,6 +690,7 @@ async function maybeBotTurn() {
   } finally {
     botBusy = false;
   }
+  });
 }
 
 // ---------- offline simulation fallback ----------
