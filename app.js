@@ -95,16 +95,16 @@ const GAS_CAP = 16777216n; // EIP-7825
 // Floors from a real Sepolia E2E run on 2026-12-07 (match #2, contract
 // 0x0ca0…709E): createMatch gasUsed 888,542 (earlier max 986,458),
 // joinMatch 1,263,839 (fresh estimate seen 1,275,041), bid 747,105 /
-// 649,327, peek 453,661, resolveRound 2,020,854. Floor = ≥1.3× the highest
-// observed gasUsed, rounded up. claimTimeout floor set from its own
-// measured run (see commit notes).
+// 649,327, peek 453,661, resolveRound 2,020,854, claimTimeout 1,240,513
+// (round-2 AFK claim, tx 0x576d0ff5…). Floor = ≥1.3× the highest observed
+// gasUsed, rounded up.
 const GAS_FLOOR = {
   createMatch: 1400000n,   // 1.3×986,458 = 1,282,395
   joinMatch: 1800000n,     // 1.3×1,275,041 = 1,657,553
   bid: 1200000n,           // 1.3×747,105 = 971,237
   peek: 800000n,           // 1.3×453,661 = 589,759
   resolveRound: 2800000n,  // 1.3×2,020,854 = 2,627,110
-  claimTimeout: 1500000n,
+  claimTimeout: 1800000n,  // 1.3×1,240,513 = 1,612,667
 };
 function isNetworkError(e) {
   if (!e) return false;
