@@ -1,0 +1,14 @@
+# Secrets — never commit
+.env
+.env.*
+*.key
+*.pem
+*mnemonic*
+*wallet*.json
+testnet-wallet.json
+
+# Dependencies / build output
+node_modules/
+artifacts/
+cache/
+dist/

@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BlindBidDuel — Sealed-Bid Bluffing Duel on FHE</title>
+<link rel="stylesheet" href="style.css" />
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+</head>
+<body>
+<header>
+  <div class="logo">🂡 BlindBidDuel</div>
+  <div class="tagline">A sealed-bid bluffing duel that only works because the bids stay encrypted.</div>
+  <div class="head-actions">
+    <span id="netBadge" class="badge">Ethereum Sepolia</span>
+    <button id="connectBtn" class="btn primary">Connect wallet</button>
+    <span id="accountLabel" class="account"></span>
+  </div>
+</header>
+
+<div id="statusBar" class="status">Loading…</div>
+
+<main>
+  <section class="card" id="howto">
+    <h2>How to play (20 seconds)</h2>
+    <ol>
+      <li>Two players, <b>5 rounds</b>, each starts with an <b>encrypted budget of 100 chips</b>.</li>
+      <li>Every round the contract draws an <b>encrypted prize (16–47 points)</b> on-chain — nobody knows it, not even the contract host.</li>
+      <li>Both players submit an <b>encrypted bid</b>. The higher bid wins the prize and pays its own bid. <b>The losing bid is never revealed — to anyone, ever.</b></li>
+      <li>Once per match you may <b>Peek</b>: decrypt a single bit — “is this round’s prize ≥ 32?” — without learning the prize itself.</li>
+      <li>If your opponent goes AFK past the round deadline (100 blocks), claim the timeout and take the round. After round 5, both scores become public and the champion is verifiable by anyone.</li>
+    </ol>
+  </section>
+
+  <section class="card" id="lobby">
+    <h2>Lobby</h2>
+    <div class="row">
+      <button id="createBtn" class="btn primary" disabled>Create match</button>
+      <input id="joinId" type="number" min="0" placeholder="Match ID" />
+      <button id="joinBtn" class="btn" disabled>Join match</button>
+      <button id="loadBtn" class="btn ghost">Load match</button>
+    </div>
+    <div class="row">
+      <button id="botBtn" class="btn accent" disabled>🤖 Play demo vs Bot (on-chain)</button>
+      <span class="hint">Bot uses its own testnet wallet, funded with 0.01 test ETH from yours. Real FHE bids on Sepolia.</span>
+    </div>
+    <div id="shareBox" class="share hidden">
+      Share this match: <span id="shareText"></span>
+      <button id="copyBtn" class="btn small">Copy link</button>
+    </div>
+    <div class="hint" id="chainInfo">Contract: <a id="contractLink" href="#" target="_blank" rel="noopener"></a> · <span id="nextIdInfo"></span></div>
+  </section>
+
+  <section class="card hidden" id="game">
+    <h2>Match <span id="matchTitle"></span></h2>
+    <div class="grid">
+      <div class="panel">
+        <h3>Round <span id="roundLabel">–</span> / 5</h3>
+        <div id="phaseLabel" class="phase">–</div>
+        <div id="deadlineLabel" class="hint"></div>
+        <div class="players">
+          <div class="player" id="playerABox">
+            <div class="pname">Player A <span id="youA" class="you hidden">YOU</span></div>
+            <div class="paddr" id="addrA">—</div>
+            <div class="pstate" id="bidStateA">no bid yet</div>
+            <div class="pstate" id="peekStateA"></div>
+          </div>
+          <div class="vs">VS</div>
+          <div class="player" id="playerBBox">
+            <div class="pname">Player B <span id="youB" class="you hidden">YOU</span></div>
+            <div class="paddr" id="addrB">—</div>
+            <div class="pstate" id="bidStateB">no bid yet</div>
+            <div class="pstate" id="peekStateB"></div>
+          </div>
+        </div>
+        <div id="lastResult" class="result hidden"></div>
+        <div id="finalResult" class="result final hidden"></div>
+      </div>
+
+      <div class="panel">
+        <h3>Your sealed bid</h3>
+        <div class="budget-line">Your budget: <b id="myBudget">🔒 encrypted</b> · Your score: <b id="myScore">🔒 encrypted</b>
+          <button id="decryptMineBtn" class="btn small ghost">Decrypt mine</button>
+        </div>
+        <input id="bidSlider" type="range" min="0" max="100" value="20" />
+        <div class="row">
+          <input id="bidInput" type="number" min="0" max="100" value="20" />
+          <span class="hint">chips (bids above your budget are clamped to all-in inside FHE — your budget never leaks)</span>
+        </div>
+        <div class="row">
+          <button id="bidBtn" class="btn primary" disabled>🔒 Place encrypted bid</button>
+          <button id="peekBtn" class="btn" disabled>👁 Peek (prize ≥ 32?)</button>
+        </div>
+        <div id="peekResult" class="peek-result hidden"></div>
+        <div class="row">
+          <button id="resolveBtn" class="btn accent" disabled>Resolve round</button>
+          <button id="timeoutBtn" class="btn danger" disabled>Claim AFK timeout</button>
+        </div>
+        <div class="hint">Resolve becomes available when both bids are in. Only the prize and the winner become public — both bid amounts stay secret forever.</div>
+      </div>
+    </div>
+    <h3>Round history (public facts only)</h3>
+    <ul id="history" class="history"></ul>
+  </section>
+
+  <section class="card hidden" id="simCard">
+    <h2>Offline simulation</h2>
+    <p class="hint">The FHE relayer could not be initialised in this browser, so on-chain encrypted bids are unavailable here. This local simulation mirrors the exact contract rules (prize 16–47, budget 100, winner pays own bid, Peek once, ties pay nothing) so the game loop can still be tried. On a normal browser with MetaMask the real Sepolia mode above is used.</p>
+    <div class="row">
+      <button id="simStartBtn" class="btn primary">Start simulation vs Bot</button>
+    </div>
+    <div id="simArea" class="hidden">
+      <div class="budget-line">Round <b id="simRound">1</b>/5 · Your budget <b id="simBudget">100</b> · Your score <b id="simScore">0</b> · Bot score <b id="simBotScore">0</b> (bot budget hidden)</div>
+      <input id="simSlider" type="range" min="0" max="100" value="20" />
+      <div class="row">
+        <input id="simInput" type="number" min="0" max="100" value="20" />
+        <button id="simBidBtn" class="btn primary">Place bid</button>
+        <button id="simPeekBtn" class="btn">👁 Peek</button>
+      </div>
+      <div id="simPeekResult" class="peek-result hidden"></div>
+      <ul id="simHistory" class="history"></ul>
+      <div id="simFinal" class="result final hidden"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Why this game collapses on a transparent chain</h2>
+    <table class="collapse">
+      <thead><tr><th>State</th><th>On a transparent chain</th><th>With FHE (this game)</th></tr></thead>
+      <tbody>
+        <tr><td>Your bid</td><td>Opponent reads it from the mempool and bids +1. Bluffing is impossible.</td><td>Bid is a ciphertext. The contract compares ciphertexts; the losing bid is never revealed.</td></tr>
+        <tr><td>The prize</td><td>Known before bidding → everyone bids exactly prize−1. No decisions left.</td><td>Drawn encrypted on-chain before bids open; revealed only after the round resolves.</td></tr>
+        <tr><td>Budgets</td><td>Opponent knows exactly when you are broke and when to all-in.</td><td>Budgets stay encrypted; over-budget bids clamp to all-in inside FHE without leaking the budget.</td></tr>
+        <tr><td>Scores</td><td>Comeback math is public; late rounds become arithmetic, not bluffing.</td><td>Scores encrypted all match; made public only after round 5 for verifiable settlement.</td></tr>
+        <tr><td>Peek hint</td><td>Any “hint” would have to reveal the prize itself.</td><td>Selective ACL decrypts one derived bit (prize ≥ 32) for one player only.</td></tr>
+      </tbody>
+    </table>
+    <p class="hint">Fairness: the prize is drawn by on-chain FHE randomness <i>before</i> bidding opens and revealed after resolution — check the order yourself on <a id="etherscanLink" href="#" target="_blank" rel="noopener">Etherscan Sepolia</a>. No host can change the number after seeing your bid, because the host never sees it either.</p>
+  </section>
+</main>
+
+<footer>
+  BlindBidDuel · Zama Developer Program Season 5 (Confidential Gaming) · Sepolia testnet only — no real funds.
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
