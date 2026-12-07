@@ -101,7 +101,73 @@ async function sendFhe(contractObj, method, args) {
   } catch (_) {
     gasLimit = GAS_FALLBACK[method] || 2500000n;
   }
-  return contractObj[method](...args, { gasLimit });
+  setTxPending(true);
+  try {
+    return await contractObj[method](...args, { gasLimit });
+  } catch (e) {
+    setTxPending(false);
+    throw e;
+  }
+}
+
+// ---------- tx lifecycle hardening ----------
+// One tx at a time: action buttons lock while a tx is pending so a double
+// tap can never fire a duplicate bid/join. Tx states are reported distinctly
+// (submitted → confirmed / reverted / timeout), state is re-read from chain
+// after every confirmation, and reverts are classified from the receipt:
+// gasUsed == gasLimit means out-of-gas (a retry with the buffer can help),
+// gasUsed < gasLimit means the contract itself reverted (more gas cannot
+// help, so no gas-retry is suggested).
+let txPending = false;
+const ACTION_BTNS = ["createBtn", "joinBtn", "botBtn", "bidBtn", "peekBtn", "resolveBtn", "timeoutBtn", "decryptMineBtn", "loadBtn"];
+function setTxPending(on) {
+  txPending = on;
+  for (const id of ACTION_BTNS) { const el = $(id); if (el && on) el.disabled = true; }
+  if (!on) {
+    enableLobby();
+    if (matchId !== null) refresh(); // re-read state; refresh() re-enables per state
+  }
+}
+const TX_WAIT_MS = 180000;
+async function waitTx(tx, label) {
+  const hash = tx.hash || "";
+  setStatus(label + " submitted" + (hash ? " (tx " + hash.slice(0, 10) + "…)" : "") + " — waiting for confirmation…");
+  try {
+    const rc = await tx.wait(1, TX_WAIT_MS);
+    if (rc && rc.status === 0) throw classifyRevert(tx, rc, label);
+    setStatus(label + " confirmed on-chain" + (rc ? " (block " + rc.blockNumber + ")" : "") + ".", "ok");
+    return rc;
+  } catch (e) {
+    if (e && e.bbdClassified) throw e;
+    const rc = (e && (e.receipt || (e.info && e.info.receipt))) || null;
+    if (rc && rc.status === 0) throw classifyRevert(tx, rc, label);
+    if (e && (e.code === "TIMEOUT" || /timeout/i.test(e.message || ""))) {
+      const err = new Error(label + " timed out waiting for confirmation — the tx may still land. " +
+        "Check it on Etherscan" + (hash ? " (" + hash.slice(0, 10) + "…)" : "") +
+        ", then reload this page: the match state is re-read from chain.");
+      err.bbdClassified = true;
+      throw err;
+    }
+    throw e;
+  } finally {
+    setTxPending(false);
+  }
+}
+function classifyRevert(tx, rc, label) {
+  const used = rc.gasUsed != null ? BigInt(rc.gasUsed) : null;
+  const limit = tx.gasLimit != null ? BigInt(tx.gasLimit) : null;
+  let err;
+  if (used !== null && limit !== null && used >= limit) {
+    err = new Error(label + " reverted out-of-gas (gas used = gas limit " + used.toString() +
+      "). FHE gas varies per block — retrying is safe, the app sends with a 1.5× buffer.");
+  } else {
+    err = new Error(label + " was reverted by the contract" +
+      (used !== null ? " (gas used " + used.toString() + (limit !== null ? " of " + limit.toString() : "") + ")" : "") +
+      " — this is a contract rule, not a gas problem, so retrying with more gas would not help. " +
+      "The match state below is re-read from chain; check the phase/round and act accordingly.");
+  }
+  err.bbdClassified = true;
+  return err;
 }
 function fheDiag(stage) {
   return "stage=" + stage +
@@ -219,7 +285,7 @@ async function connect() {
     setStatus("Ready. FHE relayer initialised — bids will be encrypted in your browser.", "ok");
   }
   enableLobby();
-  const q = new URLSearchParams(location.search).get("match");
+  const q = new URLSearchParams(location.search).get("match") || localStorage.getItem("bbd-match");
   if (q !== null && q !== "") { $("joinId").value = q; await loadMatch(BigInt(q)); }
   refreshChainInfo();
 }
@@ -240,10 +306,11 @@ async function refreshChainInfo() {
 
 // ---------- match actions ----------
 async function createMatch() {
+  if (txPending) return;
   try {
     setStatus("Creating match…");
     const tx = await sendFhe(contract, "createMatch", []);
-    const rc = await tx.wait();
+    const rc = await waitTx(tx, "Create match");
     for (const log of rc.logs) {
       try {
         const p = contract.interface.parseLog(log);
@@ -258,12 +325,13 @@ async function createMatch() {
 }
 
 async function joinMatch() {
+  if (txPending) return;
   const id = $("joinId").value;
   if (id === "") { setStatus("Enter a match ID first.", "err"); return; }
   try {
     setStatus("Joining match #" + id + "…");
     const tx = await sendFhe(contract, "joinMatch", [BigInt(id)]);
-    await tx.wait();
+    await waitTx(tx, "Join match");
     setStatus("Joined match #" + id + ". Round 1 prize has been drawn (encrypted). Place your bid!", "ok");
     await loadMatch(BigInt(id));
   } catch (e) { setStatus("Join failed: " + errText(e), "err"); }
@@ -271,6 +339,13 @@ async function joinMatch() {
 
 async function loadMatch(id) {
   matchId = BigInt(id);
+  // Recovery: keep the active match in the URL + localStorage so a browser
+  // refresh (or a timeout above) lands back on the same match, with state
+  // re-read from chain by refresh().
+  try {
+    localStorage.setItem("bbd-match", matchId.toString());
+    history.replaceState(null, "", location.pathname + "?match=" + matchId.toString());
+  } catch (_) {}
   $("game").classList.remove("hidden");
   $("matchTitle").textContent = "#" + matchId.toString();
   knownMyScore = null;
@@ -286,13 +361,14 @@ function showShare() {
 }
 
 async function placeBid() {
+  if (txPending) return;
   const v = Math.max(0, Math.min(100, parseInt($("bidInput").value || "0", 10)));
   try {
     setStatus("Encrypting your bid of " + v + " chips locally…");
     const { handle, proof } = await encryptBid(v, account);
     setStatus("Sending encrypted bid…");
     const tx = await sendFhe(contract, "bid", [matchId, handle, proof]);
-    await tx.wait();
+    await waitTx(tx, "Bid");
     setStatus("Bid sealed on-chain. Nobody — not even the contract — can see the amount.", "ok");
     await refresh();
     maybeBotTurn();
@@ -300,10 +376,11 @@ async function placeBid() {
 }
 
 async function doPeek() {
+  if (txPending) return;
   try {
     setStatus("Peeking (one encrypted bit only)…");
     const tx = await sendFhe(contract, "peek", [matchId]);
-    await tx.wait();
+    await waitTx(tx, "Peek");
     const handle = await contract.getPeekHint(matchId, isA);
     const res = await userDecrypt([handle], account, (d, t, m) => signer.signTypedData(d, t, m));
     const bit = clearVal(res, handle);
@@ -317,19 +394,21 @@ async function doPeek() {
 }
 
 async function resolveRound() {
+  if (txPending) return;
   try {
     setStatus("Resolving round (comparing ciphertexts on-chain)…");
     const tx = await sendFhe(contract, "resolveRound", [matchId]);
-    await tx.wait();
+    await waitTx(tx, "Resolve round");
     await refresh(true);
   } catch (e) { setStatus("Resolve failed: " + errText(e), "err"); }
 }
 
 async function claimTimeout() {
+  if (txPending) return;
   try {
     setStatus("Claiming AFK timeout…");
     const tx = await sendFhe(contract, "claimTimeout", [matchId]);
-    await tx.wait();
+    await waitTx(tx, "Timeout claim");
     await refresh(true);
   } catch (e) { setStatus("Timeout claim failed: " + errText(e), "err"); }
 }
@@ -456,6 +535,7 @@ async function renderHistory() {
 
 // ---------- demo vs bot (real on-chain, second wallet) ----------
 async function startBotDemo() {
+  if (txPending) return;
   try {
     setStatus("Preparing bot wallet…");
     let pk = localStorage.getItem("bbd-bot-pk");
@@ -468,15 +548,16 @@ async function startBotDemo() {
       // gasLimit × gasPrice up front, so fund generously (test ETH, refunded
       // unused gas returns to the bot wallet anyway).
       setStatus("Funding bot wallet with 0.03 test ETH…");
+      setTxPending(true);
       const fund = await signer.sendTransaction({ to: botWallet.address, value: ethers.parseEther("0.03") });
-      await fund.wait();
+      await waitTx(fund, "Bot funding");
     }
     bot = { wallet: botWallet, contract: new ethers.Contract(CONTRACT, ABI, botWallet), address: botWallet.address };
     setStatus("Bot ready (" + short(bot.address) + "). Creating your match…");
     await createMatch();
     setStatus("Bot joining match #" + matchId + "…");
     const tx = await sendFhe(bot.contract, "joinMatch", [matchId]);
-    await tx.wait();
+    await waitTx(tx, "Bot join");
     setStatus("Demo match live! Place your bid — the bot will answer with its own encrypted bid.", "ok");
     await refresh();
   } catch (e) { setStatus("Bot demo failed: " + errText(e), "err"); }
@@ -505,7 +586,7 @@ async function maybeBotTurn() {
       const botPeekUsed = botIsA ? m.peekUsedA : m.peekUsedB;
       if (Number(m.round) === 3 && !botPeekUsed) {
         const ptx = await sendFhe(bot.contract, "peek", [matchId]);
-        await ptx.wait();
+        await waitTx(ptx, "Bot peek");
         const h = await bot.contract.getPeekHint(matchId, botIsA);
         const res = await userDecrypt([h], bot.address, (d, t, msg) => bot.wallet.signTypedData(d, t, msg));
         amount = clearVal(res, h) ? 35 + Math.floor(Math.random() * 25) : 5 + Math.floor(Math.random() * 10);
@@ -513,12 +594,12 @@ async function maybeBotTurn() {
       }
       const { handle, proof } = await encryptBid(amount, bot.address);
       const tx = await sendFhe(bot.contract, "bid", [matchId, handle, proof]);
-      await tx.wait();
+      await waitTx(tx, "Bot bid");
       setStatus("Bot placed its encrypted bid. " + (bothBid ? "" : "Your move when ready."));
       await refresh();
     } else if (bothBid) {
       const tx = await sendFhe(bot.contract, "resolveRound", [matchId]);
-      await tx.wait();
+      await waitTx(tx, "Bot resolve");
       await refresh(true);
     }
   } catch (e) {
@@ -616,5 +697,5 @@ contract = new ethers.Contract(CONTRACT, ABI, provider);
 setStatus("Initialising FHE relayer…");
 startFheInit();
 refreshChainInfo();
-const q0 = new URLSearchParams(location.search).get("match");
+const q0 = new URLSearchParams(location.search).get("match") || localStorage.getItem("bbd-match");
 if (q0 !== null && q0 !== "") { $("joinId").value = q0; loadMatch(BigInt(q0)); }
