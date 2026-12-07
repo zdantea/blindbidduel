@@ -5,9 +5,12 @@
 const CONTRACT = "0x0ca0b8bC1ae8Be4cD64e7c8009aC031E5C57709E";
 const CHAIN_ID = 11155111; // Ethereum Sepolia
 const RPC_URL = "https://ethereum-sepolia-rpc.publicnode.com";
-const RELAYER_ESM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.2.0/+esm";
-const TFHE_WASM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.2.0/lib/tfhe_bg.wasm";
-const KMS_WASM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.2.0/lib/kms_lib_bg.wasm";
+// relayer-sdk 0.4.5: matches @fhevm/solidity 0.11.x deployment on Sepolia
+// (ACL 0xf0Ffdc93…, gatewayChainId 10901, relayer https://relayer.testnet.zama.org/v2).
+// The old 0.2.0 pointed at the dead relayer.testnet.zama.cloud and stale addresses.
+const RELAYER_ESM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.4.5/+esm";
+const TFHE_WASM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.4.5/lib/tfhe_bg.wasm";
+const KMS_WASM = "https://cdn.jsdelivr.net/npm/@zama-fhe/relayer-sdk@0.4.5/lib/kms_lib_bg.wasm";
 
 const ABI = [
   "function createMatch() returns (uint256)",
@@ -134,7 +137,19 @@ async function userDecrypt(handles, userAddress, signFn) {
 
 async function publicDecrypt(handles) {
   const res = await fhe.publicDecrypt(handles);
-  return res; // record handle -> clear value
+  // SDK 0.4.x returns { clearValues, abiEncodedClearValues, decryptionProof };
+  // 0.2.0 returned the clear-values record directly.
+  return res.clearValues ?? res;
+}
+
+// ClearValues keys are 0x-hex handles; look up case-insensitively so a
+// checksummed/lowercase mismatch between ethers and the SDK cannot miss.
+function clearVal(res, handle) {
+  if (!res || !handle) return undefined;
+  if (res[handle] !== undefined) return res[handle];
+  const lower = String(handle).toLowerCase();
+  for (const k of Object.keys(res)) if (k.toLowerCase() === lower) return res[k];
+  return undefined;
 }
 
 // ---------- wallet / contract ----------
@@ -253,7 +268,7 @@ async function doPeek() {
     await tx.wait();
     const handle = await contract.getPeekHint(matchId, isA);
     const res = await userDecrypt([handle], account, (d, t, m) => signer.signTypedData(d, t, m));
-    const bit = res[handle];
+    const bit = clearVal(res, handle);
     $("peekResult").classList.remove("hidden");
     $("peekResult").innerHTML = bit
       ? "👁 Peek: this round’s prize is <b>≥ 32</b> — a big one. Bid accordingly."
@@ -287,9 +302,9 @@ async function decryptMine() {
     setStatus("Decrypting your budget & score (EIP-712 signature)…");
     const [bH, sH] = await Promise.all([contract.getBudget(matchId, isA), contract.getScore(matchId, isA)]);
     const res = await userDecrypt([bH, sH], account, (d, t, m) => signer.signTypedData(d, t, m));
-    $("myBudget").textContent = String(res[bH]) + " chips";
-    $("myScore").textContent = String(res[sH]) + " pts";
-    knownMyScore = Number(res[sH]);
+    $("myBudget").textContent = String(clearVal(res, bH)) + " chips";
+    $("myScore").textContent = String(clearVal(res, sH)) + " pts";
+    knownMyScore = Number(clearVal(res, sH));
     setStatus("Only you can decrypt these — your opponent sees ciphertext handles.", "ok");
   } catch (e) { setStatus("Decrypt failed: " + errText(e), "err"); }
 }
@@ -346,8 +361,8 @@ async function showLastResult(m) {
     const [aWonH, prizeH] = await contract.getLastResult(matchId);
     if (prizeH === ethers.ZeroHash) return;
     const res = await publicDecrypt([aWonH, prizeH]);
-    const prize = Number(res[prizeH]);
-    const aWon = Boolean(res[aWonH]);
+    const prize = Number(clearVal(res, prizeH));
+    const aWon = Boolean(clearVal(res, aWonH));
     let text;
     if (m.lastRoundVoid) {
       text = "Last round: <b>void</b> (timeout with no bids) — prize of " + prize + " discarded, nobody paid.";
@@ -355,7 +370,7 @@ async function showLastResult(m) {
       // Own score delta tells me whether I won; bids themselves stay secret.
       const sH = await contract.getScore(matchId, isA);
       const sRes = await userDecrypt([sH], account, (d, t, msg) => signer.signTypedData(d, t, msg));
-      const now = Number(sRes[sH]);
+      const now = Number(clearVal(sRes, sH));
       const iWon = now > knownMyScore;
       knownMyScore = now;
       $("myScore").textContent = now + " pts";
@@ -374,7 +389,7 @@ async function showFinal(m) {
   try {
     const [sAH, sBH] = await Promise.all([contract.getScore(matchId, true), contract.getScore(matchId, false)]);
     const res = await publicDecrypt([sAH, sBH]);
-    const sa = Number(res[sAH]), sb = Number(res[sBH]);
+    const sa = Number(clearVal(res, sAH)), sb = Number(clearVal(res, sBH));
     const winner = sa === sb ? "Draw!" : "🏆 Player " + (sa > sb ? "A" : "B") + " wins the duel!";
     const el = $("finalResult");
     el.innerHTML = "Final scores (now public): A <b>" + sa + "</b> — B <b>" + sb + "</b>. " + winner;
@@ -452,7 +467,7 @@ async function maybeBotTurn() {
         await ptx.wait();
         const h = await bot.contract.getPeekHint(matchId, botIsA);
         const res = await userDecrypt([h], bot.address, (d, t, msg) => bot.wallet.signTypedData(d, t, msg));
-        amount = res[h] ? 35 + Math.floor(Math.random() * 25) : 5 + Math.floor(Math.random() * 10);
+        amount = clearVal(res, h) ? 35 + Math.floor(Math.random() * 25) : 5 + Math.floor(Math.random() * 10);
         setStatus("Bot used its Peek and sized its bid by the one-bit hint.");
       }
       const { handle, proof } = await encryptBid(amount, bot.address);
