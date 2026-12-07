@@ -412,6 +412,7 @@ async function loadMatch(id) {
   $("game").classList.remove("hidden");
   $("matchTitle").textContent = "#" + matchId.toString();
   knownMyScore = null;
+  botFundAttemptedFor = null; // one bot refuel prompt per explicit load
   await refresh();
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(refresh, 8000);
@@ -529,6 +530,7 @@ async function refresh(afterResolve = false) {
     if (afterResolve || phase === 2) await showLastResult(m);
     if (phase === 2) await showFinal(m);
     await renderHistory();
+    maybeReviveBot(); // rebuild the bot after reloads / match loads
     maybeBotTurn();
   } catch (e) {
     setStatus("Refresh failed: " + errText(e), "err");
@@ -653,17 +655,100 @@ function botBidAmount(round, botBudgetHint) {
   return 8 + Math.floor(Math.random() * 28);                        // standard
 }
 
+// ---------- bot revival after reload / match load ----------
+// The bot object used to exist only when startBotDemo() ran in this page
+// session, so reloading the page (or opening ?match=ID) left a bot match
+// with a passive opponent: rounds could only end via the ~20-minute AFK
+// timeout. Revival: when the loaded match's playerB is this browser's
+// stored bot wallet and the match is not Finished, rebuild the bot from
+// the stored key and resume normal bot play. Human-vs-human and spectator
+// matches (playerB is not the local bot) never get a bot.
+let botFundAttemptedFor = null; // matchId string: one refuel prompt per load
+let localBotAddrCache;          // undefined = unknown, null = no stored bot
+function localBotAddress() {
+  if (localBotAddrCache !== undefined) return localBotAddrCache;
+  try {
+    const pk = localStorage.getItem("bbd-bot-pk");
+    localBotAddrCache = pk ? new ethers.Wallet(pk).address : null;
+  } catch (_) { localBotAddrCache = null; }
+  return localBotAddrCache;
+}
+function isLocalBotMatch(m, botAddress) {
+  return !!botAddress && !!m && Number(m.phase) !== 2 &&
+    !!m.playerB && m.playerB.toLowerCase() === botAddress.toLowerCase();
+}
+async function fundBotIfNeeded() {
+  if (!bot || botFundAttemptedFor === String(matchId)) return;
+  const bal = await bot.wallet.provider.getBalance(bot.address);
+  if (bal >= ethers.parseEther("0.01")) { bot.lowBalance = false; return; }
+  bot.lowBalance = true;
+  if (!signer) {
+    setStatus("Bot opponent restored, but its wallet is low on Sepolia ETH — connect your wallet so it can be refuelled and keep bidding.", "err");
+    return;
+  }
+  botFundAttemptedFor = String(matchId);
+  setStatus("Bot wallet is low on test ETH — funding it with 0.03 Sepolia ETH so it can keep bidding…");
+  setTxPending(true);
+  const fund = await signer.sendTransaction({ to: bot.address, value: ethers.parseEther("0.03") });
+  await waitTx(fund, "Bot funding");
+  bot.lowBalance = false;
+}
+let botReviving = false;
+async function maybeReviveBot() {
+  if (botReviving || matchId === null || !lastState) return;
+  if (bot) {
+    // Already revived (or started by startBotDemo): only refuel if needed.
+    if (bot.lowBalance && signer) {
+      botReviving = true;
+      try { await fundBotIfNeeded(); maybeBotTurn(); }
+      catch (e) { setStatus("Bot refuel failed: " + errText(e), "err"); }
+      finally { botReviving = false; }
+    }
+    return;
+  }
+  const addr = localBotAddress();
+  if (!isLocalBotMatch(lastState, addr)) return;
+  botReviving = true;
+  try {
+    const pk = localStorage.getItem("bbd-bot-pk");
+    const rpc = new ethers.JsonRpcProvider(RPC_URL);
+    const botWallet = new ethers.Wallet(pk, rpc);
+    bot = { wallet: botWallet, contract: new ethers.Contract(CONTRACT, ABI, botWallet), address: botWallet.address };
+    setStatus("Bot opponent restored for match #" + matchId + " (" + short(bot.address) + ") — it will keep playing each round.", "ok");
+    await fundBotIfNeeded();
+    maybeBotTurn();
+  } catch (e) {
+    setStatus("Bot restore failed: " + errText(e), "err");
+  } finally {
+    botReviving = false;
+  }
+}
+
 async function maybeBotTurn() {
-  if (!bot || botBusy || matchId === null || !lastState) return;
+  if (!bot || botBusy || bot.lowBalance || !fheReady || matchId === null || !lastState) return;
   const m = lastState;
   if (Number(m.phase) !== 1) return;
   const botIsA = m.playerA.toLowerCase() === bot.address.toLowerCase();
+  const botIsB = m.playerB.toLowerCase() === bot.address.toLowerCase();
+  if (!botIsA && !botIsB) return; // bot is not a player here (spectator / human match)
   const botHasBid = botIsA ? m.hasBidA : m.hasBidB;
   const bothBid = m.hasBidA && m.hasBidB;
   botBusy = true;
   await botQueue(async () => {
   try {
-    if (!botHasBid) {
+    let pastDeadline = false;
+    try { pastDeadline = BigInt(await provider.getBlockNumber()) > m.roundDeadlineBlock; } catch (_) {}
+    if (bothBid) {
+      const tx = await sendFhe(bot.contract, "resolveRound", [matchId]);
+      await waitTx(tx, "Bot resolve");
+      await refresh(true);
+    } else if (pastDeadline) {
+      // Deadline passed with a missing bid: claim the timeout so the match
+      // keeps moving instead of bidding into a closed round.
+      const tx = await sendFhe(bot.contract, "claimTimeout", [matchId]);
+      await waitTx(tx, "Bot timeout claim");
+      await refresh(true);
+    } else if (!botHasBid) {
       // Bot peeks once, in round 3, then sizes its bid by the hint.
       let amount = botBidAmount(Number(m.round));
       const botPeekUsed = botIsA ? m.peekUsedA : m.peekUsedB;
@@ -678,12 +763,8 @@ async function maybeBotTurn() {
       const { handle, proof } = await encryptBid(amount, bot.address);
       const tx = await sendFhe(bot.contract, "bid", [matchId, handle, proof]);
       await waitTx(tx, "Bot bid");
-      setStatus("Bot placed its encrypted bid. " + (bothBid ? "" : "Your move when ready."));
+      setStatus("Bot placed its encrypted bid. Your move when ready.");
       await refresh();
-    } else if (bothBid) {
-      const tx = await sendFhe(bot.contract, "resolveRound", [matchId]);
-      await waitTx(tx, "Bot resolve");
-      await refresh(true);
     }
   } catch (e) {
     setStatus("Bot step failed: " + errText(e), "err");
