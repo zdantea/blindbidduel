@@ -63,7 +63,45 @@ function errText(e) {
   const name = e.name && e.name !== "Error" ? e.name + ": " : "";
   const msg = e.shortMessage || e.reason || e.message || String(e);
   const cause = e.cause ? " (cause: " + errText(e.cause) + ")" : "";
-  return name + msg + cause;
+  // Out-of-gas heuristic: a reverted receipt that burned the whole gas limit
+  // almost always means the limit was too low (FHE gas varies block to block).
+  let oog = "";
+  const rc = e.receipt || (e.info && e.info.receipt);
+  if (rc && rc.status === 0 && rc.gasUsed != null) {
+    const used = BigInt(rc.gasUsed);
+    const limit = e.transaction && e.transaction.gasLimit != null ? BigInt(e.transaction.gasLimit) : null;
+    if (limit !== null && used >= limit) {
+      oog = " — this looks like an out-of-gas revert (gas used = gas limit " + used.toString() +
+        "); FHE gas varies per block, so just retry: the app now sends with a 1.5× gas buffer.";
+    }
+  }
+  return name + msg + cause + oog;
+}
+
+// FHE operations cost variable gas from block to block (coprocessor work is
+// priced per execution path), so ethers' point estimate can undershoot and
+// the tx dies out-of-gas (observed live: bot joinMatch gasLimit == gasUsed
+// 1,057,484 while a fresh estimate was 1,275,041). Every FHE contract call
+// therefore sends with gasLimit = ceil(estimate × 1.5); if estimation itself
+// fails, fall back to a generous fixed limit per function. Unused gas is
+// refunded, so the buffer only costs anything when the extra gas is needed.
+const GAS_FALLBACK = {
+  createMatch: 1500000n,
+  joinMatch: 2500000n,
+  bid: 2500000n,
+  peek: 1500000n,
+  resolveRound: 2500000n,
+  claimTimeout: 1500000n,
+};
+async function sendFhe(contractObj, method, args) {
+  let gasLimit;
+  try {
+    const est = await contractObj[method].estimateGas(...args);
+    gasLimit = (est * 3n + 1n) / 2n; // ceil(est × 1.5)
+  } catch (_) {
+    gasLimit = GAS_FALLBACK[method] || 2500000n;
+  }
+  return contractObj[method](...args, { gasLimit });
 }
 function fheDiag(stage) {
   return "stage=" + stage +
@@ -204,7 +242,7 @@ async function refreshChainInfo() {
 async function createMatch() {
   try {
     setStatus("Creating match…");
-    const tx = await contract.createMatch();
+    const tx = await sendFhe(contract, "createMatch", []);
     const rc = await tx.wait();
     for (const log of rc.logs) {
       try {
@@ -224,7 +262,7 @@ async function joinMatch() {
   if (id === "") { setStatus("Enter a match ID first.", "err"); return; }
   try {
     setStatus("Joining match #" + id + "…");
-    const tx = await contract.joinMatch(BigInt(id));
+    const tx = await sendFhe(contract, "joinMatch", [BigInt(id)]);
     await tx.wait();
     setStatus("Joined match #" + id + ". Round 1 prize has been drawn (encrypted). Place your bid!", "ok");
     await loadMatch(BigInt(id));
@@ -253,7 +291,7 @@ async function placeBid() {
     setStatus("Encrypting your bid of " + v + " chips locally…");
     const { handle, proof } = await encryptBid(v, account);
     setStatus("Sending encrypted bid…");
-    const tx = await contract.bid(matchId, handle, proof);
+    const tx = await sendFhe(contract, "bid", [matchId, handle, proof]);
     await tx.wait();
     setStatus("Bid sealed on-chain. Nobody — not even the contract — can see the amount.", "ok");
     await refresh();
@@ -264,7 +302,7 @@ async function placeBid() {
 async function doPeek() {
   try {
     setStatus("Peeking (one encrypted bit only)…");
-    const tx = await contract.peek(matchId);
+    const tx = await sendFhe(contract, "peek", [matchId]);
     await tx.wait();
     const handle = await contract.getPeekHint(matchId, isA);
     const res = await userDecrypt([handle], account, (d, t, m) => signer.signTypedData(d, t, m));
@@ -281,7 +319,7 @@ async function doPeek() {
 async function resolveRound() {
   try {
     setStatus("Resolving round (comparing ciphertexts on-chain)…");
-    const tx = await contract.resolveRound(matchId);
+    const tx = await sendFhe(contract, "resolveRound", [matchId]);
     await tx.wait();
     await refresh(true);
   } catch (e) { setStatus("Resolve failed: " + errText(e), "err"); }
@@ -290,7 +328,7 @@ async function resolveRound() {
 async function claimTimeout() {
   try {
     setStatus("Claiming AFK timeout…");
-    const tx = await contract.claimTimeout(matchId);
+    const tx = await sendFhe(contract, "claimTimeout", [matchId]);
     await tx.wait();
     await refresh(true);
   } catch (e) { setStatus("Timeout claim failed: " + errText(e), "err"); }
@@ -425,16 +463,19 @@ async function startBotDemo() {
     const rpc = new ethers.JsonRpcProvider(RPC_URL);
     const botWallet = new ethers.Wallet(pk, rpc);
     const bal = await rpc.getBalance(botWallet.address);
-    if (bal < ethers.parseEther("0.005")) {
-      setStatus("Funding bot wallet with 0.01 test ETH…");
-      const fund = await signer.sendTransaction({ to: botWallet.address, value: ethers.parseEther("0.01") });
+    if (bal < ethers.parseEther("0.02")) {
+      // Bot sends FHE txs with a 1.5× gas buffer; the balance must cover
+      // gasLimit × gasPrice up front, so fund generously (test ETH, refunded
+      // unused gas returns to the bot wallet anyway).
+      setStatus("Funding bot wallet with 0.03 test ETH…");
+      const fund = await signer.sendTransaction({ to: botWallet.address, value: ethers.parseEther("0.03") });
       await fund.wait();
     }
     bot = { wallet: botWallet, contract: new ethers.Contract(CONTRACT, ABI, botWallet), address: botWallet.address };
     setStatus("Bot ready (" + short(bot.address) + "). Creating your match…");
     await createMatch();
     setStatus("Bot joining match #" + matchId + "…");
-    const tx = await bot.contract.joinMatch(matchId);
+    const tx = await sendFhe(bot.contract, "joinMatch", [matchId]);
     await tx.wait();
     setStatus("Demo match live! Place your bid — the bot will answer with its own encrypted bid.", "ok");
     await refresh();
@@ -463,7 +504,7 @@ async function maybeBotTurn() {
       let amount = botBidAmount(Number(m.round));
       const botPeekUsed = botIsA ? m.peekUsedA : m.peekUsedB;
       if (Number(m.round) === 3 && !botPeekUsed) {
-        const ptx = await bot.contract.peek(matchId);
+        const ptx = await sendFhe(bot.contract, "peek", [matchId]);
         await ptx.wait();
         const h = await bot.contract.getPeekHint(matchId, botIsA);
         const res = await userDecrypt([h], bot.address, (d, t, msg) => bot.wallet.signTypedData(d, t, msg));
@@ -471,12 +512,12 @@ async function maybeBotTurn() {
         setStatus("Bot used its Peek and sized its bid by the one-bit hint.");
       }
       const { handle, proof } = await encryptBid(amount, bot.address);
-      const tx = await bot.contract.bid(matchId, handle, proof);
+      const tx = await sendFhe(bot.contract, "bid", [matchId, handle, proof]);
       await tx.wait();
       setStatus("Bot placed its encrypted bid. " + (bothBid ? "" : "Your move when ready."));
       await refresh();
     } else if (bothBid) {
-      const tx = await bot.contract.resolveRound(matchId);
+      const tx = await sendFhe(bot.contract, "resolveRound", [matchId]);
       await tx.wait();
       await refresh(true);
     }
