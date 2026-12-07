@@ -97,6 +97,7 @@ async function initFhe() {
   }
 }
 function startFheInit() {
+  if (fheInitError) fhePromise = null; // allow retry after a failed attempt (e.g. relayer briefly down)
   if (!fhePromise) {
     fhePromise = initFhe().then(
       () => setStatus("Ready. FHE relayer initialised — connect your wallet (Sepolia) to play on-chain.", "ok"),
