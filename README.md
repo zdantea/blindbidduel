@@ -6,6 +6,8 @@ A two-player sealed-bid bluffing game built on fully homomorphic encryption
 **▶ Play it:** https://zdantea.github.io/blindbidduel/
 **Contract (Ethereum Sepolia):** [`0x0ca0b8bC1ae8Be4cD64e7c8009aC031E5C57709E`](https://sepolia.etherscan.io/address/0x0ca0b8bC1ae8Be4cD64e7c8009aC031E5C57709E)
 **Deploy tx:** `0x0ef5fe06084dc2d4dc2685941d02608a03164272cac2f89647828cdb75648126`
+**▶ Pitch video:** https://youtu.be/zdcaXtB94Z0
+**X post:** https://x.com/onegoerli/status/2130889236090065346
 
 ## How to play
 
@@ -90,4 +92,4 @@ Testnet only — no real funds anywhere in this project.
 - ✅ Contract deployed + smoke-tested on Sepolia; 7/7 local FHEVM mock tests pass.
 - ✅ Frontend live on GitHub Pages: lobby, encrypted bidding, Peek,
   resolve/timeout, public results, demo-vs-bot, offline simulation fallback.
-- ⏭ 3-minute pitch video + X post + submission (Zama Season 5, deadline 14 Dec 2026).
+- ✅ Pitch video (88s) + X post published 10 Dec 2026; Zama Season 5 submission in progress (deadline 14 Dec 2026).
